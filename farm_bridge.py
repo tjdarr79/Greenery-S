@@ -6,18 +6,18 @@ Reads the local Farmhand SSE stream (/farm-data) and republishes confirmed
 sensor values to MQTT with Home Assistant auto-discovery, so sensors appear
 in HA automatically without hand-written YAML.
 
-CONFIRMED DEVICE MAP (do not change without re-verifying against dashboard):
-    94E68607D218  -> Cultivation dosing  (pH, EC, temp)
-    244CAB0FD624  -> Nursery dosing      (pH, EC, temp)
-    94E68607D090  -> Environmental       (CO2, RH, temp)
-    8C4B14715024  -> Input module:
-                        analog_1 -> Cultivation depth  (raw, uncalibrated offset)
-                        analog_2 -> Nursery depth
-                        analog_3 -> Left send pressure
-                        analog_4 -> Right send pressure
-    244CAB0FC00C  -> 32-channel output relay (NOT YET MAPPED to function - published
-                      as raw output_N booleans only, no friendly names yet)
-    E831CDC7E680  -> Dosing tank level sensors, digital_1..4 (see DOSING TANK LEVELS)
+BOARDS (each farm's IDs come from the app options - see BOARD IDS). The
+roles, with 3 Corners Farm's IDs for reference only:
+    cultivation_dosing  94E68607D218  pH, EC, temp
+    nursery_dosing      244CAB0FD624  pH, EC, temp
+    environmental       94E68607D090  CO2, RH, temp
+    input               8C4B14715024  analog_1 -> Cultivation depth  (raw, uncalibrated offset)
+                                      analog_2 -> Nursery depth
+                                      analog_3 -> Left send pressure
+                                      analog_4 -> Right send pressure
+    output              244CAB0FC00C  32-channel output relay (see OUTPUT_MAP)
+    dosing_tank_level   E831CDC7E680  Dosing tank level sensors, digital_1..4
+                                      (see DOSING TANK LEVELS)
 
 Requires: pip install aiohttp paho-mqtt --break-system-packages
 """
@@ -119,6 +119,239 @@ DEVICE_INFO = {
 }
 
 # ---------------------------------------------------------------------------
+# BOARD IDS
+#
+# Every farm's boards have their own IDs. Each role below is an app option
+# (run.sh passes it as FARM_<OPTION>, e.g. FARM_OUTPUT_ID). Blank means:
+#   environmental, output - the live board of that type with the newest
+#       last_update.
+#   input - the live input board that reports every depth/pressure input
+#       (analog_1-4). Never guessed between two: a farm can have two input
+#       boards, and a coin flip would move depth onto the wrong one.
+#   dosing_tank_level - the one live input board, other than the input board,
+#       that reports every tank level input. Never guessed between two.
+#   cultivation_dosing, nursery_dosing - NEVER guessed. The two are the same
+#       type, and a swap would put nursery pH on the cultivation sensor. An
+#       ERROR lists every live dosing board with its EC and pH instead, and
+#       their sensors stay unavailable until the IDs are set.
+# Live: connected is true and last_update is at most BOARD_LIVE_SECONDS old.
+# A board's type is the frame's own `type` if it sends one, else read from
+# what it reports (pH+ec dosing, CO2+RH environmental, output_N output,
+# analog_N/digital_N input).
+#
+# Decided once per start, on the first frame that settles each role, and kept
+# until restart: a board change mid-run never moves a sensor silently. Board
+# IDs are in no unique_id or topic, so setting one moves no entity.
+# ---------------------------------------------------------------------------
+
+BOARD_LIVE_SECONDS = 600
+
+# role -> (app option, farmhand board type, label in the log)
+BOARD_ROLES = {
+    "environmental":      ("environmental_id",      "environmental", "Environmental"),
+    "input":              ("input_id",              "input",         "Input (depth, send pressure)"),
+    "output":             ("output_id",             "output",        "Output (relays)"),
+    "cultivation_dosing": ("cultivation_dosing_id", "dosing",        "Cultivation dosing"),
+    "nursery_dosing":     ("nursery_dosing_id",     "dosing",        "Nursery dosing"),
+    "dosing_tank_level":  ("dosing_tank_level_id",  "input",         "Dosing tank level"),
+}
+DOSING_ROLES = ("cultivation_dosing", "nursery_dosing")
+BOARD_TYPES = {kind for _o, kind, _l in BOARD_ROLES.values()}
+
+_OUTPUT_KEY = re.compile(r"^output_\d+$")
+_INPUT_KEY = re.compile(r"^(analog|digital)_\d+$")
+
+
+def board_available_topic(role: str) -> str:
+    """Retained online/offline: offline only while an option must name the
+    role's board. Gates that role's sensors and its Module Online sensor."""
+    return f"{MQTT_BASE_TOPIC}/board/{role}/available"
+
+
+def _with_board_availability(bridge_topic: str, role) -> dict:
+    """Discovery availability: the bridge's, and the role's board's if any."""
+    if not role:
+        return {"availability_topic": bridge_topic}
+    return {"availability": [{"topic": bridge_topic},
+                             {"topic": board_available_topic(role)}],
+            "availability_mode": "all"}
+
+
+def board_type(entry):
+    """farmhand's type for one frame entry, or None if it cannot be told."""
+    if not isinstance(entry, dict):
+        return None
+    kind = entry.get("type")
+    if isinstance(kind, str) and kind.strip().lower() in BOARD_TYPES:
+        return kind.strip().lower()
+    state = entry.get("state")
+    if not isinstance(state, dict):
+        return None
+    keys = set(state)
+    if {"pH", "ec"} <= keys:
+        return "dosing"
+    if {"CO2", "RH"} <= keys:
+        return "environmental"
+    if any(_OUTPUT_KEY.match(str(k)) for k in keys):
+        return "output"
+    if any(_INPUT_KEY.match(str(k)) for k in keys):
+        return "input"
+    return None
+
+
+def board_live_at(entry, now: float):
+    """The board's last_update if it is live at `now` (epoch s), else None."""
+    if not isinstance(entry, dict) or entry.get("connected") is not True:
+        return None
+    last = entry.get("last_update")
+    if isinstance(last, bool) or not isinstance(last, (int, float)):
+        return None
+    last = float(last)
+    if not math.isfinite(last) or now - last > BOARD_LIVE_SECONDS:
+        return None
+    return last
+
+
+def _board_value(entry, key):
+    state = entry.get("state") if isinstance(entry, dict) else None
+    return state.get(key, "?") if isinstance(state, dict) else "?"
+
+
+class BoardIds:
+    """Which board ID serves each role - configured, or found in the frame."""
+
+    def __init__(self, configured: dict, role_keys: dict):
+        # role -> state keys that role's readings need (e.g. analog_1-4)
+        self.role_keys = {r: tuple(role_keys.get(r, ())) for r in BOARD_ROLES}
+        self.configured = {r: (configured.get(r) or "").strip() for r in BOARD_ROLES}
+        self._ids = {r: v for r, v in self.configured.items() if v}
+        self._settled = set()       # startup check and log done
+        self._needs_config = set()  # settled, and only an option can fix it
+        self._waiting_logged = set()
+        self._published = {}
+
+    @classmethod
+    def from_env(cls, role_keys: dict):
+        return cls({r: os.environ.get(f"FARM_{opt.upper()}", "")
+                    for r, (opt, _t, _l) in BOARD_ROLES.items()}, role_keys)
+
+    def get(self, role: str):
+        return self._ids.get(role)
+
+    def unresolved_by_config(self, role: str) -> bool:
+        return role in self._needs_config
+
+    def log_config(self):
+        for role, (opt, _t, label) in BOARD_ROLES.items():
+            if self.configured[role]:
+                log.info("%s board: %s (%s)", label, self.configured[role], opt)
+            elif role in DOSING_ROLES:
+                log.info("%s board: %s is blank - never auto-detected", label, opt)
+            else:
+                log.info("%s board: %s is blank - auto-detect from the first frame",
+                         label, opt)
+
+    def on_frame(self, client, payload, now=None):
+        """Settle every role not yet settled. Cheap once they all are."""
+        if len(self._settled) == len(BOARD_ROLES):
+            return
+        boards = payload.get("state") if isinstance(payload, dict) else None
+        if not isinstance(boards, dict):
+            return
+        now = time.time() if now is None else now
+        for role in BOARD_ROLES:          # input settles before dosing_tank_level
+            if role not in self._settled:
+                self._settle(role, boards, now)
+            want = "offline" if role in self._needs_config else "online"
+            if client is not None and self._published.get(role) != want:
+                client.publish(board_available_topic(role), want, qos=1, retain=True)
+                self._published[role] = want
+
+    def _live(self, boards, kind, now):
+        """[(id, entry, last_update)] for every live board of `kind`."""
+        found = []
+        for dev_id, entry in boards.items():
+            last = board_live_at(entry, now)
+            if last is not None and board_type(entry) == kind:
+                found.append((dev_id, entry, last))
+        return found
+
+    def _reports(self, entry, role) -> bool:
+        state = entry.get("state") if isinstance(entry, dict) else None
+        return isinstance(state, dict) and all(k in state for k in self.role_keys[role])
+
+    def _settle(self, role, boards, now):
+        opt, kind, label = BOARD_ROLES[role]
+        configured = self.configured[role]
+
+        if configured:
+            if configured not in boards:
+                live = sorted(d for d, _e, _l in self._live(boards, kind, now))
+                log.warning("%s board %s (%s) is not in the farm's data. Live %s "
+                            "boards: %s", label, configured, opt, kind,
+                            ", ".join(live) or "none")
+            self._settled.add(role)
+            return
+
+        if role in DOSING_ROLES:
+            self._dosing_blank(role, boards, now)
+            return
+
+        live = self._live(boards, kind, now)
+        if role == "input":
+            tank = self.configured["dosing_tank_level"]
+            live = [b for b in live if b[0] != tank and self._reports(b[1], role)]
+        elif role == "dosing_tank_level":
+            if not self.role_keys[role]:
+                self._settled.add(role)        # every tank disabled: not needed
+                return
+            if "input" not in self._settled:
+                return                         # wait until input is decided
+            input_id = self._ids.get("input")
+            live = [b for b in live if b[0] != input_id]
+            live = [b for b in live if self._reports(b[1], role)]
+
+        if not live:
+            if role not in self._waiting_logged:
+                log.warning("%s board: %s is blank and no live %s board is in the "
+                            "farm's data yet - still looking", label, opt, kind)
+                self._waiting_logged.add(role)
+            return
+
+        if role in ("input", "dosing_tank_level") and len(live) > 1:
+            listing = "; ".join(
+                f"{d} (" + ", ".join(f"{k} {_board_value(e, k)}"
+                                     for k in self.role_keys[role]) + ")"
+                for d, e, _l in sorted(live, key=lambda b: b[0]))
+            log.error("%s board: %s is blank and %d live input boards fit - not "
+                      "guessing. Set %s in the app's Configuration and restart. "
+                      "Candidates: %s", label, opt, len(live), opt, listing)
+            self._needs_config.add(role)
+            self._settled.add(role)
+            return
+
+        dev_id = max(live, key=lambda b: b[2])[0]
+        self._ids[role] = dev_id
+        log.info("%s board: %s (auto-detected; %s was blank, %d live %s board%s)",
+                 label, dev_id, opt, len(live), kind, "" if len(live) == 1 else "s")
+        self._settled.add(role)
+
+    def _dosing_blank(self, role, boards, now):
+        opt, _kind, label = BOARD_ROLES[role]
+        taken = {self.configured[r]: BOARD_ROLES[r][0] for r in DOSING_ROLES
+                 if r != role and self.configured[r]}
+        listing = "; ".join(
+            f"{d} (EC {_board_value(e, 'ec')}, pH {_board_value(e, 'pH')}"
+            + (f", already {taken[d]}" if d in taken else "") + ")"
+            for d, e, _l in sorted(self._live(boards, "dosing", now), key=lambda b: b[0]))
+        log.error("%s board: %s is blank - its pH, EC and water temp stay "
+                  "unavailable (dosing boards are never guessed). Set %s in the "
+                  "app's Configuration and restart. Live dosing boards: %s",
+                  label, opt, opt, listing or "none")
+        self._needs_config.add(role)
+        self._settled.add(role)
+
+# ---------------------------------------------------------------------------
 # Sensor definitions - drives both MQTT topic naming and HA discovery payloads
 # ---------------------------------------------------------------------------
 
@@ -126,47 +359,47 @@ DEVICE_INFO = {
 class SensorDef:
     unique_id: str          # stable HA entity id suffix
     name: str                # friendly name shown in HA
-    device_id: str           # source device key in the SSE payload
-    state_path: tuple        # path into state[device_id]["state"] dict, e.g. ("pH",)
+    board: str               # BOARD_ROLES role whose board reports it
+    state_path: tuple        # path into state[<board id>]["state"] dict, e.g. ("pH",)
     unit: str = None
     device_class: str = None # HA device_class, e.g. "temperature", "humidity", "co2"
     state_class: str = "measurement"
 
 SENSORS = [
     # --- Cultivation dosing ---
-    SensorDef("cultivation_ph", "Cultivation pH", "94E68607D218", ("pH",),
+    SensorDef("cultivation_ph", "Cultivation pH", "cultivation_dosing", ("pH",),
               unit="pH"),
-    SensorDef("cultivation_ec", "Cultivation EC", "94E68607D218", ("ec",),
+    SensorDef("cultivation_ec", "Cultivation EC", "cultivation_dosing", ("ec",),
               unit="µS/cm"),
-    SensorDef("cultivation_water_temp", "Cultivation Water Temp", "94E68607D218", ("temp",),
+    SensorDef("cultivation_water_temp", "Cultivation Water Temp", "cultivation_dosing", ("temp",),
               unit="°C", device_class="temperature"),
 
     # --- Nursery dosing ---
-    SensorDef("nursery_ph", "Nursery pH", "244CAB0FD624", ("pH",),
+    SensorDef("nursery_ph", "Nursery pH", "nursery_dosing", ("pH",),
               unit="pH"),
-    SensorDef("nursery_ec", "Nursery EC", "244CAB0FD624", ("ec",),
+    SensorDef("nursery_ec", "Nursery EC", "nursery_dosing", ("ec",),
               unit="µS/cm"),
-    SensorDef("nursery_water_temp", "Nursery Water Temp", "244CAB0FD624", ("temp",),
+    SensorDef("nursery_water_temp", "Nursery Water Temp", "nursery_dosing", ("temp",),
               unit="°C", device_class="temperature"),
 
     # --- Environmental ---
-    SensorDef("farm_co2", "Farm CO2", "94E68607D090", ("CO2",),
+    SensorDef("farm_co2", "Farm CO2", "environmental", ("CO2",),
               unit="ppm", device_class="carbon_dioxide"),
-    SensorDef("farm_humidity", "Farm Humidity", "94E68607D090", ("RH",),
+    SensorDef("farm_humidity", "Farm Humidity", "environmental", ("RH",),
               unit="%", device_class="humidity"),
-    SensorDef("farm_air_temp", "Farm Air Temp", "94E68607D090", ("temp",),
+    SensorDef("farm_air_temp", "Farm Air Temp", "environmental", ("temp",),
               unit="°C", device_class="temperature"),
 
-    # --- Depth / pressure (input module 8C4B14715024) ---
+    # --- Depth / pressure (input board) ---
     # NOTE: Cultivation depth (analog_1) is uncalibrated - raw value published,
     # will not match Farmhand's displayed % until sensor is recalibrated.
-    SensorDef("cultivation_depth_raw", "Cultivation Depth (raw)", "8C4B14715024", ("analog_1",),
+    SensorDef("cultivation_depth_raw", "Cultivation Depth (raw)", "input", ("analog_1",),
               unit="%"),
-    SensorDef("nursery_depth", "Nursery Depth", "8C4B14715024", ("analog_2",),
+    SensorDef("nursery_depth", "Nursery Depth", "input", ("analog_2",),
               unit="%"),
-    SensorDef("left_send_pressure", "Left Send Pressure", "8C4B14715024", ("analog_3",),
+    SensorDef("left_send_pressure", "Left Send Pressure", "input", ("analog_3",),
               unit="%"),
-    SensorDef("right_send_pressure", "Right Send Pressure", "8C4B14715024", ("analog_4",),
+    SensorDef("right_send_pressure", "Right Send Pressure", "input", ("analog_4",),
               unit="%"),
 ]
 
@@ -216,8 +449,6 @@ OUTPUT_MAP = {
     31: ("Cultivation LED Right Red C",    "light",   "CB10"),
     32: ("Cultivation LED Right Blue",     "light",   "CB8"),
 }
-
-OUTPUT_DEVICE_ID = "244CAB0FC00C"
 
 # Channels the owner intentionally holds in manual. Without this exclusion the
 # Task Mode sensor reads true forever and means nothing.
@@ -283,8 +514,9 @@ BINARY_SENSORS = [
 
 
 def _output_board(payload: dict) -> dict:
+    dev_id = BOARDS.get("output")
     try:
-        return payload["state"][OUTPUT_DEVICE_ID]
+        return payload["state"][dev_id] if dev_id else {}
     except (KeyError, TypeError):
         return {}
 
@@ -293,7 +525,8 @@ def publish_binary_states(client, payload: dict):
     global _BOARD_FRAME_AT
     board = _output_board(payload)
     if not board:
-        log.warning("Output board %s missing from frame", OUTPUT_DEVICE_ID)
+        log.warning("Output board %s missing from frame",
+                    BOARDS.get("output") or "(output_id not found yet)")
         output_board_lost(client)
         return
 
@@ -556,6 +789,8 @@ def run_farm_command(handler, *args):
 # Captured from the farmhand local UI 2026-09-25; the pumps physically ran:
 #     {"command": "manual_action", "module": "244CAB0FC00C",
 #      "output": "output_2", "type": "set_output", "value": "on"}
+# "module" is the output board's ID - 3 Corners Farm's here; the bridge sends
+# BOARDS.get("output").
 #
 # Same endpoint as Task Mode. farmhand replies "Control message received!" to
 # EVERY command, including ones it ignores, so the reply proves nothing: the
@@ -643,7 +878,7 @@ def _switch_output(client, ch: int, want_on: bool, prefix: str = "") -> bool:
     started = time.monotonic()
     try:
         reply = farmhand_command({
-            "command": "manual_action", "module": OUTPUT_DEVICE_ID,
+            "command": "manual_action", "module": BOARDS.get("output"),
             "output": key, "type": "set_output",
             "value": "on" if want_on else "off",
         })
@@ -957,21 +1192,25 @@ def cool_down_on_frame(client, outputs: dict):
 # Replicates the Freight Farms built-in alert "Module has been offline for 5
 # minutes" locally, so it still fires when the farmhand cloud is unreachable.
 #
-# device_id -> (friendly name, severity, what breaks when it is offline)
-# Severity drives which automation treats it as critical.
+# board role -> (friendly name, severity, what breaks when it is offline)
+# Severity drives which automation treats it as critical. The role's board ID
+# comes from BOARDS. A blank role with no live board of its type reads offline;
+# one only an option can settle (a blank dosing ID, two candidate input
+# boards) is unavailable instead - a farm that was just updated must not page
+# "Dosing Module Offline" for a board that is running fine.
 # ---------------------------------------------------------------------------
 
 MODULE_MAP = {
-    "94E68607D090": ("Environmental Module", "critical",
-                     "farm refuses to run HVAC or LEDs"),
-    "244CAB0FC00C": ("Output Module", "critical",
-                     "no farm equipment receives power"),
-    "94E68607D218": ("Cultivation Dosing Module", "high",
-                     "no cultivation dosing; pH and EC drift uncorrected"),
-    "244CAB0FD624": ("Nursery Dosing Module", "high",
-                     "no nursery dosing; pH and EC drift uncorrected"),
-    "8C4B14715024": ("Input Module", "info",
-                     "tank depth and pressure data stops updating"),
+    "environmental": ("Environmental Module", "critical",
+                      "farm refuses to run HVAC or LEDs"),
+    "output": ("Output Module", "critical",
+               "no farm equipment receives power"),
+    "cultivation_dosing": ("Cultivation Dosing Module", "high",
+                           "no cultivation dosing; pH and EC drift uncorrected"),
+    "nursery_dosing": ("Nursery Dosing Module", "high",
+                       "no nursery dosing; pH and EC drift uncorrected"),
+    "input": ("Input Module", "info",
+              "tank depth and pressure data stops updating"),
 }
 
 # farmhand's own definition of offline.
@@ -989,7 +1228,7 @@ MODULE_SENSORS = [
         device_class="connectivity",
         entity_category=None if _sev in ("critical", "high") else "diagnostic",
     )
-    for _dev, (_name, _sev, _why) in MODULE_MAP.items()
+    for _role, (_name, _sev, _why) in MODULE_MAP.items()
 ] + [
     # One rollup so a dashboard can show a single red light, and so an
     # automation can catch a module we have not individually mapped.
@@ -1009,8 +1248,11 @@ def publish_module_states(client, payload: dict):
     now = time.time()
     any_offline = False
 
-    for dev_id, (name, _sev, _why) in MODULE_MAP.items():
-        dev = devices.get(dev_id) or {}
+    for role, (name, _sev, _why) in MODULE_MAP.items():
+        if BOARDS.unresolved_by_config(role):
+            continue                  # unavailable, see board_available_topic
+        dev_id = BOARDS.get(role)
+        dev = (devices.get(dev_id) if dev_id else None) or {}
 
         if not dev:
             online = False
@@ -1024,7 +1266,7 @@ def publish_module_states(client, payload: dict):
 
         if not online:
             any_offline = True
-            log.warning("Module offline: %s (%s)", name, dev_id)
+            log.warning("Module offline: %s (%s)", name, dev_id or "no board found")
 
         client.publish(
             f"{MQTT_BASE_TOPIC}/{_module_slug(name)}_online/state",
@@ -1040,12 +1282,15 @@ def publish_module_states(client, payload: dict):
 
 
 def publish_module_discovery(client, availability_topic: str):
+    roles = {f"{_module_slug(name)}_online": role
+             for role, (name, _s, _w) in MODULE_MAP.items()}
     for bsensor in MODULE_SENSORS:
+        role = roles.get(bsensor.unique_id)
         payload = {
             "name": bsensor.name,
             "unique_id": f"greenery_s_{bsensor.unique_id}",
             "state_topic": f"{MQTT_BASE_TOPIC}/{bsensor.unique_id}/state",
-            "availability_topic": availability_topic,
+            **_with_board_availability(availability_topic, role),
             "payload_on": "ON",
             "payload_off": "OFF",
             "device": DEVICE_INFO,
@@ -1066,8 +1311,9 @@ def publish_module_discovery(client, availability_topic: str):
 # DOSING TANK LEVELS
 #
 # Each of the four 1-gallon dosing tanks has an optical level sensor that
-# trips when the tank is almost empty: four digital inputs on module
-# E831CDC7E680. farmhand shows them on its Environmental card as "ok" or low.
+# trips when the tank is almost empty: four digital inputs on the dosing tank
+# level board (BOARDS role dosing_tank_level). farmhand shows them on its
+# Environmental card as "ok" or low.
 #
 # Owner tests, 2026-10-29 (tools/farmhand/dosing_levels.py):
 #   - 0 = ok. Low is ASSUMED to be 1 (dosing_level_low_value) - no real low
@@ -1087,7 +1333,6 @@ def publish_module_discovery(client, availability_topic: str):
 # DOSING_ALERT_TOPIC; automation 23 hands it to script.farm_alerts.
 # ---------------------------------------------------------------------------
 
-DOSING_DEVICE_ID = "E831CDC7E680"
 DOSING_DEFAULT_NAMES = ("Nutrient A", "Nutrient B", "pH Down", "Boost / pH Up")
 DOSING_DEFAULT_INPUTS = ("digital_1", "digital_2", "digital_3", "digital_4")
 
@@ -1375,7 +1620,7 @@ class DosingMonitor:
         now = time.monotonic() if now is None else now
         wall = time.time() if wall is None else wall
         try:
-            dev = payload["state"][DOSING_DEVICE_ID]
+            dev = payload["state"][BOARDS.get("dosing_tank_level")]
             inputs = dev["state"] if dev.get("connected") is not False else {}
         except (KeyError, TypeError, AttributeError):
             inputs = {}
@@ -1511,7 +1756,8 @@ class DosingMonitor:
                 if t.available is not False and now - last > DOSING_STALE_SECONDS:
                     t.available = False
                     log.warning("%s tank level: no %s reading from module %s for %ss - "
-                                "unavailable", t.name, t.input_key, DOSING_DEVICE_ID,
+                                "unavailable", t.name, t.input_key,
+                                BOARDS.get("dosing_tank_level") or "(none found)",
                                 DOSING_STALE_SECONDS)
                     client.publish(_dosing_available_topic(t.slot), "offline",
                                    qos=1, retain=True)
@@ -1574,6 +1820,13 @@ DOSING = DosingMonitor(
     fault_changes=_dosing_env_int("FARM_DOSING_SENSOR_FAULT_CHANGES_PER_HOUR", 20, 1, 3600),
     silent_days=_dosing_env_int("FARM_DOSING_SILENT_DAYS", 21, 1, 365),
 )
+
+# Each role's board must report these before auto-detect will pick it.
+BOARD_ROLE_KEYS = {
+    "input": tuple(s.state_path[0] for s in SENSORS if s.board == "input"),
+    "dosing_tank_level": tuple(dict.fromkeys(t.input_key for t in DOSING.tanks)),
+}
+BOARDS = BoardIds.from_env(BOARD_ROLE_KEYS)
 
 
 async def watch_dosing_tanks(client):
@@ -2033,7 +2286,7 @@ def publish_discovery(client: mqtt.Client):
             "name": sensor.name,
             "unique_id": f"greenery_s_{sensor.unique_id}",
             "state_topic": state_topic,
-            "availability_topic": availability_topic,
+            **_with_board_availability(availability_topic, sensor.board),
             "device": DEVICE_INFO,
         }
         if sensor.unit:
@@ -2058,7 +2311,7 @@ def publish_discovery(client: mqtt.Client):
 
 def extract_value(payload: dict, sensor: SensorDef):
     try:
-        device_state = payload["state"][sensor.device_id]["state"]
+        device_state = payload["state"][BOARDS.get(sensor.board)]["state"]
         value = device_state
         for key in sensor.state_path:
             value = value[key]
@@ -2068,10 +2321,17 @@ def extract_value(payload: dict, sensor: SensorDef):
 
 
 def publish_states(client: mqtt.Client, payload: dict):
+    try:
+        BOARDS.on_frame(client, payload)
+    except Exception:
+        log.exception("Board IDs: frame not checked")
     for sensor in SENSORS:
+        dev_id = BOARDS.get(sensor.board)
+        if dev_id is None:
+            continue          # logged once by BOARDS; unavailable or still looking
         value = extract_value(payload, sensor)
         if value is None:
-            log.warning(f"No value found for {sensor.name} (device {sensor.device_id})")
+            log.warning(f"No value found for {sensor.name} (device {dev_id})")
             continue
         state_topic = f"{MQTT_BASE_TOPIC}/{sensor.unique_id}/state"
         client.publish(state_topic, round(value, 2) if isinstance(value, float) else value, retain=True)
@@ -2864,6 +3124,7 @@ def log_farm_identity():
 
 async def run_forever():
     log_farm_identity()
+    BOARDS.log_config()
     DOSING.log_config()
     mqtt_client = None
 

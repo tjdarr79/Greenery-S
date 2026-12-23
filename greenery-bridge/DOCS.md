@@ -37,6 +37,12 @@ Home Assistant automatically — there is nothing to type.
 | `mqtt_port` | `0` | Blank/0 means 1883 |
 | `mqtt_user` | *(blank)* | Only for an external broker |
 | `mqtt_password` | *(blank)* | Only for an external broker |
+| `environmental_id` | *(blank)* | Environmental board. Blank: found automatically — see [Board IDs](#board-ids) |
+| `input_id` | *(blank)* | Input board with depth and send pressure. Blank: found automatically unless two boards fit |
+| `output_id` | *(blank)* | Relay (output) board. Blank: found automatically |
+| `cultivation_dosing_id` | *(blank)* | Cultivation dosing board. **Never guessed** — blank leaves cultivation pH, EC and water temp unavailable |
+| `nursery_dosing_id` | *(blank)* | Nursery dosing board. **Never guessed**, same as cultivation |
+| `dosing_tank_level_id` | *(blank)* | Input board the tank level sensors are on. Blank: found automatically unless two boards fit |
 | `dosing_tank_names` | `Nutrient A`, `Nutrient B`, `pH Down`, `Boost / pH Up` | One per tank, farmhand's order. **Set before the first start** — see [Dosing tank levels](#dosing-tank-levels) |
 | `dosing_tank_inputs` | `digital_1` … `digital_4` | The input each tank's sensor is wired to. Swap two to fix a swapped wire |
 | `dosing_tanks_enabled` | `true` ×4 | A tank set `false` gets no entities and no alerts |
@@ -48,9 +54,52 @@ Home Assistant automatically — there is nothing to type.
 **Leave every `mqtt_*` field blank** unless you run a broker outside Home
 Assistant. Filling them in overrides the automatic detection.
 
-Only `farm_name` always needs attention. `farm_host` needs it only if your farm
-controller does not use the stock address — the Task Mode buttons follow it
-automatically.
+Only `farm_name` and the two dosing board IDs always need attention.
+`farm_host` needs it only if your farm controller does not use the stock
+address — the Task Mode buttons follow it automatically.
+
+## Board IDs
+
+Every farm's boards (farmhand calls them modules) have their own IDs, such as
+`94E68607D218`. The app reads each one from its option, so the same app runs
+on any farm.
+
+| Option | Blank means |
+|---|---|
+| `environmental_id`, `output_id` | The live board of that type with the newest data is used |
+| `input_id` | The live input board reporting `analog_1`–`analog_4` (depth, send pressure). A farm can have two input boards; if both fit, nothing is picked |
+| `dosing_tank_level_id` | The one other live input board reporting every tank input. If that is not certain, nothing is picked |
+| `cultivation_dosing_id`, `nursery_dosing_id` | **Nothing is picked, ever.** The two boards are the same type, and a swap would put nursery pH on the cultivation sensor |
+
+*Live* means farmhand reports the board connected and its data is under 10
+minutes old. The choice is made once per start and logged:
+
+```
+Environmental board: 94E68607D090 (auto-detected; environmental_id was blank, 1 live environmental board)
+```
+
+Whenever a board is not picked, the Log says why with an `ERROR` that lists
+the candidates, and that board's sensors (and its *Module Online* sensor) stay
+**unavailable** — not offline, so no module-offline alert fires. For the
+dosing boards it lists every live one with its current EC and pH:
+
+```
+Cultivation dosing board: cultivation_dosing_id is blank - its pH, EC and water temp stay unavailable (dosing boards are never guessed). Set cultivation_dosing_id in the app's Configuration and restart. Live dosing boards: 244CAB0FD624 (EC 1205, pH 6.08); 94E68607D218 (EC 1810, pH 5.92)
+```
+
+Match each EC and pH to the Cultivation and Nursery readings on farmhand's
+own page, copy each ID into its option, **Save**, and restart the app.
+
+An ID that is set but not in the farm's data logs a `WARNING` listing the live
+boards of that type, e.g. after a board is replaced. The set ID is kept, never
+swapped for another.
+
+**After updating to 1.6.0** every option above is blank, so the cultivation
+and nursery pH, EC and water temp go unavailable until the two dosing IDs are
+set. Open the **Log** right after the update, set the IDs it lists, and
+restart. Setting all six is the surest: then nothing depends on detection.
+Changing a board ID moves no entity — IDs are in no entity ID, unique ID or
+MQTT topic.
 
 ## Farm name
 
@@ -283,7 +332,7 @@ for investigating a new reply. Leave it off otherwise.
 Each 1-gallon dosing tank has an optical level sensor that trips when the tank
 is almost empty (Owner's Manual: *Dosing Tank Level Sensors*). farmhand shows
 them on its Environmental card as *ok* or low. The app reads the same four
-inputs, module `E831CDC7E680`, and adds per tank:
+inputs, on the dosing tank level board (`dosing_tank_level_id`), and adds per tank:
 
 | Entity | Shows |
 |---|---|
@@ -376,7 +425,7 @@ it repeats. The repeat timers are kept on the broker (retained,
 `farm/dosing_tank_N/memory`), so restarting the app or Home Assistant neither
 repeats an alert nor forgets one.
 
-**No alert for unavailable.** If module `E831CDC7E680` is missing from the
+**No alert for unavailable.** If the dosing tank level board is missing from the
 data for more than 60 s, the Level and Sensor Fault entities go
 *unavailable*, never Low. A routine data-stream reconnect, a few seconds about
 once a minute, changes nothing. This module is **not** among the five that
@@ -532,7 +581,7 @@ for. Check `Any Module Offline` in the device. A module can keep reporting
 `connected` while its data stops advancing, and every reading downstream will
 look plausible and mean nothing.
 
-**`[WARNING] Output board 244CAB0FC00C missing from frame`** — a data frame
+**`[WARNING] Output board <id> missing from frame`** — a data frame
 arrived without the relay (output) module. No pump command can be confirmed
 without it, so the pump switches grey out at once, and a Pump switch or
 Cool-Down press is refused (`REFUSED - no recent data from the output board`)

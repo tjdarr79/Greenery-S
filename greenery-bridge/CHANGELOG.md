@@ -1,5 +1,42 @@
 # Changelog
 
+## 1.6.0
+
+Board IDs are app options. Until now the bridge had 3 Corners Farm's six
+module IDs built in, so on any other farm the sensors on a differently
+numbered board never appeared. No entity ID, unique_id or MQTT topic changes.
+
+**Action needed after updating:** the options arrive blank, and the two
+dosing boards are never guessed, so **cultivation and nursery pH, EC and water
+temp go unavailable** until `cultivation_dosing_id` and `nursery_dosing_id` are
+set. Open the app's **Log**: an `ERROR` lists every live dosing board with its
+EC and pH. Match them to farmhand, copy the IDs into **Configuration**, Save,
+restart. Setting all six IDs removes any dependence on detection. See DOCS,
+"Board IDs".
+
+- **New options** `environmental_id`, `input_id`, `output_id`,
+  `cultivation_dosing_id`, `nursery_dosing_id`, `dosing_tank_level_id`, all
+  blank by default.
+- **Blank environmental or output ID:** the live board of that type with the
+  newest `last_update` is used. *Live* = `connected` true and `last_update`
+  under 600 s old, so a replaced board farmhand still lists is skipped. Chosen
+  once per start and logged.
+- **Blank input or dosing tank level ID:** a farm can have two input boards (3
+  Corners does). `input_id` picks only a board reporting `analog_1`-`analog_4`;
+  `dosing_tank_level_id` only the other input board reporting every tank
+  input. If more than one fits, an `ERROR` lists them and nothing is picked.
+- **Blank dosing ID:** an `ERROR` listing each live dosing board's ID, EC and
+  pH; those sensors stay unavailable.
+- **A set ID missing from the farm's data:** a `WARNING` listing the live
+  boards of that type. The set ID is kept.
+- A board's type is the frame's own `type` if farmhand sends one, otherwise
+  read from what it reports (pH+EC dosing, CO2+RH environmental, `output_N`
+  output, `analog_N`/`digital_N` input).
+- Each role's sensors and its *Module Online* sensor also wait on a new
+  retained topic, `farm/board/<role>/available`. It reads `offline` only while
+  an option must name the board, so an unset dosing ID shows *unavailable*,
+  never Module Offline - automation 17 does not page.
+
 ## 1.5.2
 
 Exhaust Fan (ch12) added to the manual-control switches, and the Controls

@@ -236,6 +236,11 @@ does not use them.
 Reverse-engineered by cross-referencing the SSE payload against the Farmhand
 dashboard's live displayed values. Do not change without re-verifying.
 
+These are **3 Corners Farm's** IDs. Every farm's are its own: the app reads
+them from its board ID options, and finds the environmental, input, output and
+tank level boards itself when those are blank. The two dosing boards are never
+guessed — see `greenery-bridge/DOCS.md`, *Board IDs*.
+
 | Device ID | Type | Role | Fields |
 |---|---|---|---|
 | `94E68607D218` | dosing | **Cultivation** | pH, EC, water temp |

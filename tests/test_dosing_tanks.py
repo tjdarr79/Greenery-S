@@ -48,18 +48,25 @@ sys.path.insert(0, str(ROOT))
 import farm_bridge as fb  # noqa: E402
 
 
+# 3 Corners Farm's dosing tank level board, set as dosing_tank_level_id.
+DEV = "E831CDC7E680"
+_BOARDS = mock.patch.object(
+    fb, "BOARDS", fb.BoardIds({"dosing_tank_level": DEV}, fb.BOARD_ROLE_KEYS))
+
+
 def setUpModule():
     logging.disable(logging.CRITICAL)     # the bridge's own log lines
+    _BOARDS.start()
 
 
 def tearDownModule():
+    _BOARDS.stop()
     logging.disable(logging.NOTSET)
 
 
 DAY = 86400
 HOUR = 3600
 WALL0 = 1_800_000_000.0
-DEV = fb.DOSING_DEVICE_ID
 
 
 class FakeClient:

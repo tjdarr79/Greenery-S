@@ -39,6 +39,42 @@ configuration:
   mqtt_password:
     name: MQTT password (override)
     description: Only for a broker outside Home Assistant.
+  environmental_id:
+    name: Environmental board ID
+    description: >-
+      The module ID of the board reporting CO2, humidity and air temperature.
+      Blank: the live environmental board is found in the farm's data and its
+      ID logged at start.
+  input_id:
+    name: Input board ID (depth, send pressure)
+    description: >-
+      The input board reporting tank depth and send pressure (analog_1-4).
+      Blank: found in the farm's data - unless two input boards could be it;
+      then the Log lists both and this must be set.
+  output_id:
+    name: Output board ID
+    description: >-
+      The 32-channel relay board. Task Mode, the pump switches and Cool-Down
+      act on it. Blank: the live output board is found in the farm's data.
+  cultivation_dosing_id:
+    name: Cultivation dosing board ID
+    description: >-
+      The dosing board reporting cultivation pH, EC and water temperature.
+      Never guessed: while blank those sensors are unavailable and the Log
+      lists every live dosing board with its EC and pH - match them to
+      farmhand's Cultivation readings.
+  nursery_dosing_id:
+    name: Nursery dosing board ID
+    description: >-
+      The dosing board reporting nursery pH, EC and water temperature. Never
+      guessed, like the cultivation one - match the Log's EC and pH to
+      farmhand's Nursery readings.
+  dosing_tank_level_id:
+    name: Dosing tank level board ID
+    description: >-
+      The input board the four dosing tank level sensors are wired to. Blank:
+      the one other input board reporting every tank input is used; if that
+      is not certain, the Log lists the candidates.
   dosing_tank_names:
     name: Dosing tank names
     description: >-
@@ -49,8 +85,9 @@ configuration:
   dosing_tank_inputs:
     name: Dosing tank inputs
     description: >-
-      Which digital input of module E831CDC7E680 each tank's level sensor is
-      wired to, in the same order. Swap two here to fix a swapped wire.
+      Which digital input of the dosing tank level board each tank's level
+      sensor is wired to, in the same order. Swap two here to fix a swapped
+      wire.
   dosing_tanks_enabled:
     name: Dosing tanks in use
     description: >-

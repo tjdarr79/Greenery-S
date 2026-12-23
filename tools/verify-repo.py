@@ -145,7 +145,11 @@ MARKERS = {
         ("FH24_WRITABLE_KEYS = (", "settings write allow-list"),
         ("_check_settings_write(payload.get(\"settings\"))", "every command passes the allow-list"),
         ('"greenery_s_farmhand_version"', "farmhand Version sensor"),
-        ('DOSING_DEVICE_ID = "E831CDC7E680"', "dosing tank level module"),
+        ('BOARDS.get("dosing_tank_level")', "tank levels read from the board ID option"),
+        ("class BoardIds", "board IDs from the options or the frame"),
+        ("BOARD_LIVE_SECONDS = 600", "a board over 10 minutes stale is never picked"),
+        ("BOARDS.on_frame(client, payload)", "board IDs settled from the frames"),
+        ("if role in DOSING_ROLES:", "dosing boards never auto-detected"),
         ("class DosingMonitor", "dosing tank debounce, fault, backstop, alerts"),
         ("DOSING_LOW_ON_PERCENT = 80", "low only from a mostly-low window"),
         ("# Never decided from a partial window.", "no decision from a partial window"),
@@ -513,6 +517,40 @@ def main():
               "automation 23 listens on the bridge's DOSING_ALERT_TOPIC", f"{topics}")
     except (OSError, SyntaxError, KeyError, TypeError, yaml.YAMLError) as e:
         check(False, "dosing tank defaults readable", str(e)[:70])
+
+    print("\n--- Board IDs come from the options ---")
+    # Each farm's boards have their own IDs. One left in code works on 3
+    # Corners Farm and nowhere else; an option missing from config.yaml,
+    # run.sh or the labels reaches the bridge blank on every farm.
+    try:
+        tree = ast.parse((root / "farm_bridge.py").read_text(encoding="utf-8"))
+        roles = _module_literal(tree, "BOARD_ROLES") or {}
+        opts_needed = [opt for opt, _kind, _label in roles.values()]
+        check(len(opts_needed) == 6, f"BOARD_ROLES names {len(opts_needed)} options")
+        # CAMERA_FALLBACK is exempt: camera ids, replaced at runtime by
+        # get_farm_info's camera_aliases on any farm.
+        doc = ast.get_docstring(tree, clean=False)
+        code = [node for node in tree.body
+                if not (isinstance(node, ast.Assign) and len(node.targets) == 1
+                        and isinstance(node.targets[0], ast.Name)
+                        and node.targets[0].id == "CAMERA_FALLBACK")]
+        hard = sorted({n.value for node in code for n in ast.walk(node)
+                       if isinstance(n, ast.Constant) and isinstance(n.value, str)
+                       and n.value != doc and re.fullmatch(r"[0-9A-F]{12}", n.value)})
+        check(not hard, "farm_bridge.py has no board ID in its code", ", ".join(hard))
+        cfg = yaml.safe_load((root / "greenery-bridge/config.yaml").read_text(encoding="utf-8"))
+        labels = yaml.safe_load((root / "greenery-bridge/translations/en.yaml")
+                                .read_text(encoding="utf-8"))["configuration"]
+        run_sh = (root / "greenery-bridge/run.sh").read_text(encoding="utf-8")
+        for opt in opts_needed:
+            check(cfg["options"].get(opt) == "", f"config.yaml: {opt} defaults to blank",
+                  f"{cfg['options'].get(opt)!r}")
+            check(cfg["schema"].get(opt) == "str?", f"config.yaml: {opt} is an optional string",
+                  f"{cfg['schema'].get(opt)!r}")
+            check(opt in labels, f"translations: {opt} is a labelled field")
+            check(re.search(rf"\b{opt}\b", run_sh) is not None, f"run.sh passes {opt} to the bridge")
+    except (OSError, SyntaxError, KeyError, TypeError, yaml.YAMLError) as e:
+        check(False, "board ID options readable", str(e)[:70])
 
     print("\n--- Dashboard switches are guarded ---")
     # A switch shown without a confirmation toggles a pump on one pocket-tap.

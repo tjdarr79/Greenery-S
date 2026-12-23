@@ -40,11 +40,25 @@ def mqtt():
     return FakeMqtt()
 
 
+# 3 Corners Farm's boards, as farmhand's read_modules reply lists them
+# (fixtures/farmhand/farmhand_replies_2026-10-15.json), set in every option.
+FARM_BOARDS = {
+    "environmental": "94E68607D090",
+    "input": "8C4B14715024",
+    "output": "244CAB0FC00C",
+    "cultivation_dosing": "94E68607D218",
+    "nursery_dosing": "244CAB0FD624",
+    "dosing_tank_level": "E831CDC7E680",
+}
+
+
 @pytest.fixture(autouse=True)
 def fresh_bridge_state(monkeypatch):
-    """Every test starts like a fresh bridge with nothing from farmhand yet."""
+    """Every test starts like a fresh bridge with nothing from farmhand yet,
+    on a farm with every board ID set."""
     monkeypatch.setattr(fb, "_CAM", fb._CameraState())
     monkeypatch.setattr(fb, "LATEST_FH_SETTINGS", {})
+    monkeypatch.setattr(fb, "BOARDS", fb.BoardIds(FARM_BOARDS, fb.BOARD_ROLE_KEYS))
     yield
 
 

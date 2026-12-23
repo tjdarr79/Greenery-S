@@ -1,6 +1,6 @@
 ---
 name: Greenery S Farm Bridge
-version: "1.5.2"
+version: "1.6.0"
 slug: greenery_bridge
 description: >-
   Publishes Freight Farms Greenery S sensors, relay states and Task Mode
@@ -37,6 +37,16 @@ options:
   mqtt_port: 0
   mqtt_user: ""
   mqtt_password: ""
+  # Board IDs. Blank: environmental, input, output and the dosing tank level
+  # board are found in the farm's data; the two dosing boards are never
+  # guessed - the Log lists every live one with its EC and pH. See DOCS,
+  # "Board IDs".
+  environmental_id: ""
+  input_id: ""
+  output_id: ""
+  cultivation_dosing_id: ""
+  nursery_dosing_id: ""
+  dosing_tank_level_id: ""
   # Dosing tank level sensors, in farmhand's order. Each list is one entry per
   # tank. The names decide the entity IDs at first sight, like farm_name.
   dosing_tank_names:
@@ -69,6 +79,12 @@ schema:
   mqtt_port: int(0,65535)?
   mqtt_user: str?
   mqtt_password: password?
+  environmental_id: str?
+  input_id: str?
+  output_id: str?
+  cultivation_dosing_id: str?
+  nursery_dosing_id: str?
+  dosing_tank_level_id: str?
   dosing_tank_names:
     - str
   dosing_tank_inputs:

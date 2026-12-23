@@ -99,5 +99,14 @@ export FARM_DOSING_LEVEL_WINDOW_S="$(bashio::config 'dosing_level_window_s')"
 export FARM_DOSING_SENSOR_FAULT_CHANGES_PER_HOUR="$(bashio::config 'dosing_sensor_fault_changes_per_hour')"
 export FARM_DOSING_SILENT_DAYS="$(bashio::config 'dosing_silent_days')"
 
+# --- Board IDs -------------------------------------------------------------
+# Each as FARM_<OPTION>, e.g. FARM_OUTPUT_ID. Read with jq so a blank or
+# missing option arrives as an empty string, never "null": blank means the
+# bridge finds the board itself, or for the dosing boards logs the candidates.
+for opt in environmental_id input_id output_id cultivation_dosing_id \
+           nursery_dosing_id dosing_tank_level_id; do
+    export "FARM_${opt^^}=$(jq -r --arg k "${opt}" '.[$k] // empty' "${OPTIONS}")"
+done
+
 bashio::log.info "Starting bridge"
 exec /opt/venv/bin/python3 -u /app/farm_bridge.py
